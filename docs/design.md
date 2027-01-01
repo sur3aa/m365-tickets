@@ -1,0 +1,15 @@
+# Design notes
+
+**An unread log isn't a clean log.** Every part runs on its own. If Microsoft refuses one, that becomes a `NotChecked` result with the permission it needs, and the other parts still run.
+
+**The newest attempt decides, for each app.** People mistype, then get in. Reporting the old mistake wastes everyone's time. But looking only at the newest attempt overall hides the case where Outlook works and payroll doesn't.
+
+**Two codes that aren't failures.** 50140 is the "stay signed in?" question and 50097 is the device proving itself. Both appear in the log with an error number during a normal sign-in.
+
+**Dates in two spellings.** Microsoft calls the date `createdDateTime` on some second-step methods and `creationDateTime` on others, and leaves it off the rest. A tool that reads one spelling misses a new security key. Methods with no date are listed as a note, so a person can ask.
+
+**Rules that are switched off still count.** Someone may have switched it off to hide it, and it can be switched on again.
+
+**Names go into web addresses carefully.** Guests have a `#` in their account name, and in a web address that cuts off everything after it. Names like o'brien have an apostrophe.
+
+**One place talks to Microsoft.** `Invoke-GraphRead` can only send GET. It follows extra pages and waits when told "too many requests". The pretend Graph in the tests throws an error for anything that isn't a read.

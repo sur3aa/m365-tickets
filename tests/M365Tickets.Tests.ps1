@@ -1,0 +1,152 @@
+# A pretend Microsoft Graph. It answers in the shapes Microsoft documents, and refuses anything but a read.
+BeforeAll {
+    Set-StrictMode -Version 2.0
+    function global:Invoke-MgGraphRequest { param($Method, $Uri, $OutputType) throw 'the tests must never reach Microsoft' }
+    Import-Module "$PSScriptRoot/../M365Tickets/M365Tickets.psd1" -Force
+
+    $script:Now = [datetime]::SpecifyKind('2027-01-10T12:00:00', 'Utc')
+    $script:Huda = '{"id":"u1","displayName":"Huda Salem","userPrincipalName":"huda@contoso.com","accountEnabled":true,"usageLocation":"LY","assignedLicenses":[{"skuId":"s1"}],"licenseAssignmentStates":[{"state":"Active","error":"None"}]}'
+
+    function New-SignIn($When, $Code, $App = 'Outlook', $Country = 'LY', $Policies = '[]') {
+        '{{"createdDateTime":"{0}","appDisplayName":"{2}","ipAddress":"203.0.113.9","status":{{"errorCode":{1},"failureReason":"reason {1}"}},"location":{{"city":"","countryOrRegion":"{3}"}},"appliedConditionalAccessPolicies":{4}}}' -f $When, $Code, $App, $Country, $Policies
+    }
+    function Get-Codes($Found) { (@($Found) | Where-Object { $_ } | ForEach-Object Code) -join ',' }
+
+    # What the pretend Graph knows: part of an address -> answer. 'deny' means 403.
+    $script:World = @{}
+    Mock Invoke-MgGraphRequest -ModuleName M365Tickets {
+        if ($Method -ne 'GET') { throw "tried to $Method" }
+        foreach ($key in $World.Keys | Sort-Object Length -Descending) {
+            if ($Uri.Contains($key)) {
+                $a = $World[$key]
+                if ($a -is [scriptblock]) { $a = & $a }
+                if ($a -eq 'deny') { throw 'Response status code does not indicate success: Forbidden (403).' }
+                if ($a -match '^\[') { $a = "{`"value`":$a}" }
+                return $a | ConvertFrom-Json
+            }
+        }
+        throw 'Response status code does not indicate success: NotFound (404). ResourceNotFound'
+    }
+    Mock Start-Sleep -ModuleName M365Tickets { }
+}
+AfterAll { Remove-Item function:global:Invoke-MgGraphRequest -ErrorAction SilentlyContinue }
+
+Describe 'Why someone cannot sign in' {
+    BeforeEach {
+        $script:World.Clear()
+        $script:World['users/huda%40contoso.com?'] = $Huda
+        $script:World['auditLogs/signIns'] = '[]'
+    }
+
+    It 'explains error <Code> as <Expected>' -TestCases @(
+        @{ Code = 50126; Expected = 'WrongPassword' }, @{ Code = 50053; Expected = 'Locked' }
+        @{ Code = 53003; Expected = 'BlockedByPolicy' }, @{ Code = 500121; Expected = 'MfaFailed' }
+        @{ Code = 53000; Expected = 'DeviceNotCompliant' }, @{ Code = 99999; Expected = 'Code99999' }
+    ) {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T11:00:00Z' $Code)]"
+        Get-Codes (Get-SignInProblem huda@contoso.com -Now $Now) | Should -Be $Expected
+    }
+
+    It 'names the policy that blocked them, and not the ones that did not' {
+        $p = '[{"displayName":"Libya and Australia only","result":"failure"},{"displayName":"Require MFA","result":"success"}]'
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T11:00:00Z' 53003 'Outlook' 'FR' $p)]"
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        $f.Evidence | Should -BeLike '*Libya and Australia only*'
+        $f.Evidence | Should -Not -BeLike '*Require MFA*'
+    }
+
+    It 'says nothing when the last try worked, whatever came before' {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T10:00:00Z' 50126),$(New-SignIn '2027-01-10T11:00:00Z' 0)]"
+        Get-SignInProblem huda@contoso.com -Now $Now | Should -BeNullOrEmpty
+    }
+
+    It 'still sees one broken app behind a working one' {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T10:00:00Z' 50105 'Payroll'),$(New-SignIn '2027-01-10T11:00:00Z' 0)]"
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        $f.Code | Should -Be 'NotAssigned'
+        $f.Evidence | Should -BeLike 'Payroll*'
+    }
+
+    It 'does not call "keep me signed in?" a failure' {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T10:00:00Z' 0),$(New-SignIn '2027-01-10T11:00:00Z' 50140)]"
+        Get-SignInProblem huda@contoso.com -Now $Now | Should -BeNullOrEmpty
+    }
+
+    It 'finds a switched-off account, a missing licence and a licence that failed' {
+        $script:World['users/huda%40contoso.com?'] = $Huda -replace '"accountEnabled":true', '"accountEnabled":false' -replace '\[\{"skuId":"s1"\}\]', '[]' -replace '"Active","error":"None"', '"Error","error":"CountViolation"'
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'Disabled,NoLicence,LicenceFailed,NoAttempts'
+    }
+
+    It 'says so when the account does not exist' {
+        Get-Codes (Get-SignInProblem nobody@contoso.com -Now $Now) | Should -Be 'NotFound'
+    }
+
+    It 'never treats a log it could not read as a clean one' {
+        $script:World['auditLogs/signIns'] = 'deny'
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        $f.Level | Should -Be 'NotChecked'
+        $f.Next | Should -BeLike '*AuditLog.Read.All*'
+    }
+
+    It 'waits and tries again when Microsoft is busy' {
+        $script:Busy = 2
+        $script:World['auditLogs/signIns'] = { if ($script:Busy-- -gt 0) { throw '429 TooManyRequests' }; '[]' }
+        Get-Codes (Get-SignInProblem huda@contoso.com -Now $Now) | Should -Be 'NoAttempts'
+        Should -Invoke Start-Sleep -ModuleName M365Tickets -Times 2 -Exactly
+    }
+
+    It 'reads the second page too' {
+        $script:World['auditLogs/signIns'] = '{"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/PAGE2"}'
+        $script:World['PAGE2'] = "[$(New-SignIn '2027-01-10T11:00:00Z' 50055)]"
+        Get-Codes (Get-SignInProblem huda@contoso.com -Now $Now) | Should -Be 'PasswordExpired'
+    }
+
+    It 'copes with names that have an apostrophe or a #' {
+        $script:World["users/o%27brien%23EXT%23%40contoso.com?"] = $Huda
+        Get-Codes (Get-SignInProblem "o'brien#EXT#@contoso.com" -Now $Now) | Should -Be 'NoAttempts'
+    }
+}
+
+Describe 'What someone left behind' {
+    BeforeEach {
+        $script:World.Clear()
+        $script:World['users/huda%40contoso.com?'] = $Huda
+        foreach ($k in 'messageRules', 'authentication/methods', 'oauth2PermissionGrants', 'auditLogs/signIns') { $script:World[$k] = '[]' }
+        $script:Since = [datetime]::SpecifyKind('2027-01-08T00:00:00', 'Utc')
+    }
+
+    It 'finds nothing on a quiet account' {
+        $script:World['messageRules'] = '[{"displayName":"Invoices","isEnabled":true,"actions":{"moveToFolder":"f1"}},{"displayName":"Boss","isEnabled":true,"actions":{"forwardTo":[{"emailAddress":{"address":"omar@contoso.com"}}]}}]'
+        $script:World['authentication/methods'] = '[{"@odata.type":"#microsoft.graph.passwordAuthenticationMethod","createdDateTime":"2027-01-09T00:00:00Z"},{"@odata.type":"#microsoft.graph.fido2AuthenticationMethod","displayName":"Red key","creationDateTime":"2026-08-10T06:44:09Z"}]'
+        $script:World['oauth2PermissionGrants'] = '[{"clientId":"c1","scope":" User.Read openid profile"}]'
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-02T10:00:00Z' 0),$(New-SignIn '2027-01-09T10:00:00Z' 0)]"
+        Get-TakeoverSign huda@contoso.com -Since $Since | Should -BeNullOrEmpty
+    }
+
+    It 'finds all five things in one takeover' {
+        $script:World['messageRules'] = '[{"displayName":".","isEnabled":true,"actions":{"forwardTo":[{"emailAddress":{"address":"x@evil.example"}}]}},{"displayName":"..","isEnabled":true,"actions":{"moveToFolder":"rss","markAsRead":true}}]'
+        $script:World['authentication/methods'] = '[{"@odata.type":"#microsoft.graph.phoneAuthenticationMethod","phoneNumber":"+1 *****99"},{"@odata.type":"#microsoft.graph.fido2AuthenticationMethod","displayName":"My key","creationDateTime":"2027-01-09T03:10:00Z"}]'
+        $script:World['oauth2PermissionGrants'] = '[{"clientId":"c9","scope":"Mail.ReadWrite offline_access"}]'
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-02T10:00:00Z' 0),$(New-SignIn '2027-01-09T03:00:00Z' 0 'Outlook' 'NL'),$(New-SignIn '2027-01-09T02:00:00Z' 50126 'Outlook' 'BR')]"
+        $f = Get-TakeoverSign huda@contoso.com -Since $Since
+        Get-Codes $f | Should -Be 'MailForwarded,MailHidden,MethodNoDate,NewMethod,AppHasAccess,NewCountry'
+        ($f | Where-Object Code -EQ 'NewCountry').Evidence | Should -Not -BeLike '*BR*' -Because 'that one never got in'
+    }
+
+    It 'still reports a forwarding rule that is switched off' {
+        $script:World['messageRules'] = '[{"displayName":"x","isEnabled":false,"actions":{"redirectTo":[{"emailAddress":{"address":"x@evil.example"}}]}}]'
+        (Get-TakeoverSign huda@contoso.com -Since $Since).Evidence | Should -BeLike '*switched off now*'
+    }
+
+    It 'carries on past a part it may not read' {
+        $script:World['messageRules'] = 'deny'
+        $script:World['oauth2PermissionGrants'] = '[{"clientId":"c9","scope":"Mail.Send"}]'
+        Get-Codes (Get-TakeoverSign huda@contoso.com -Since $Since) | Should -Be 'NotChecked,AppHasAccess'
+    }
+
+    It 'does not cry wolf when there is no history' {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-09T10:00:00Z' 0)]"
+        (Get-TakeoverSign huda@contoso.com -Since $Since).Level | Should -Be 'Note'
+    }
+}

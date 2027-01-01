@@ -1,0 +1,220 @@
+# Two questions a service desk gets about Microsoft 365: "why can't I sign in?" and "was I hacked?"
+# Everything here only reads. Sign in first with Connect-MgGraph. The README lists the permissions.
+
+Set-StrictMode -Version 2.0
+
+# Microsoft documents hundreds of these codes. These are the ones a person can do something about.
+# https://learn.microsoft.com/entra/identity-platform/reference-error-codes
+$script:SignInCodes = @{
+    50034  = 'NotFound', 'There is no account with this name here', 'Check the spelling, and whether they picked the right company or a personal account'
+    50053  = 'Locked', 'Too many wrong passwords, or the address is blocked as malicious', 'Look at where the attempts came from first. If it was them, reset the password. If not, leave it locked and escalate'
+    50055  = 'PasswordExpired', 'The password has expired', 'Have them change it, or reset it after checking who they are'
+    50057  = 'Disabled', 'The account is switched off', 'Find out who switched it off and why before switching it on'
+    50074  = 'MfaNotPassed', 'The second step was asked for and not passed', 'Ask if they still have the phone. If prompts came that they did not start, treat the password as stolen'
+    50076  = 'MfaNeeded', 'This sign-in needs a second step', 'Have them sign in from a browser. An old app may not be able to ask for it'
+    50079  = 'MfaNotSetUp', 'They have to set up a second step first', 'Send them to https://aka.ms/mfasetup, or give a Temporary Access Pass'
+    50105  = 'NotAssigned', 'They have not been given this app', 'Find out which group gives the app, and ask its owner'
+    50126  = 'WrongPassword', 'The user name or password was wrong', 'Check Caps Lock and the keyboard language, then reset the password after checking who they are'
+    53000  = 'DeviceNotCompliant', 'The device does not meet the company rules', 'Open the device in Intune and see which rule it fails'
+    53001  = 'DeviceNotJoined', 'The device is not joined to the company', 'Have them use a company device, or join this one if that is allowed'
+    53003  = 'BlockedByPolicy', 'A Conditional Access policy blocked it', 'Do not turn the policy off. Show its owner this sign-in and ask what should happen'
+    500121 = 'MfaFailed', 'The second step was refused, or it timed out', 'Ask if they pressed Deny. If they did not start the sign-in, treat the password as stolen'
+}
+# Part of a normal sign-in, not a failure: "stay signed in?" and the device proving itself.
+$script:NormalSteps = 50140, 50097
+
+function Invoke-GraphRead {
+    <# The only place that talks to Microsoft. GET only, follows pages, and waits when told to. #>
+    param([Parameter(Mandatory)][string]$Uri, [int]$Limit = 1000)
+    $items = New-Object System.Collections.Generic.List[object]
+    $next = "https://graph.microsoft.com/v1.0/$Uri"
+    while ($next) {
+        $answer = $null
+        for ($try = 1; -not $answer; $try++) {
+            try { $answer = Invoke-MgGraphRequest -Method GET -Uri $next -OutputType PSObject -ErrorAction Stop }
+            catch {
+                # 429 means "too many requests, come back later". Anything else is for the caller.
+                if ($try -ge 4 -or "$($_.Exception.Message)" -notmatch '429|TooManyRequests') { throw }
+                Start-Sleep -Seconds ([math]::Pow(2, $try))
+            }
+        }
+        if (-not (Test-Has $answer 'value')) { return $answer }
+        foreach ($one in $answer.value) { $items.Add($one) }
+        $next = if ($items.Count -lt $Limit -and (Test-Has $answer '@odata.nextLink')) { $answer.'@odata.nextLink' } else { $null }
+    }
+    $items
+}
+
+function Test-Has { param($Object, [string]$Name) $null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name] -and $null -ne $Object.$Name }
+
+function Format-UserId {
+    param([string]$User)
+    # An apostrophe is normal in a name, and a # is normal in a guest's. Neither may break the address.
+    # Older .NET leaves the apostrophe alone, so that one is done by hand.
+    [uri]::EscapeDataString($User).Replace("'", '%27')
+}
+
+function New-Finding {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'It only builds an object')]
+    param([string]$Code, [string]$What, [string]$Evidence, [string]$Next, [string]$Level = 'Problem')
+    [pscustomobject]@{ PSTypeName = 'M365Tickets.Finding'; Level = $Level; Code = $Code; What = $What; Evidence = $Evidence; Next = $Next }
+}
+
+function Read-Part {
+    <# Runs one check. If Microsoft refuses, that becomes a finding. An unread log is not a clean log. #>
+    param([string]$Name, [string]$Needs, [scriptblock]$Do)
+    try { & $Do }
+    catch {
+        New-Finding -Level 'NotChecked' -Code 'NotChecked' -What "Could not read $Name" `
+            -Evidence "$($_.Exception.Message)" -Next "This needs $Needs. Until then it is unknown, not clean"
+    }
+}
+
+function Get-SignInProblem {
+    <#
+    .SYNOPSIS
+    Says why someone can't sign in to Microsoft 365.
+    .EXAMPLE
+    Get-SignInProblem huda@contoso.com | Format-List
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory, Position = 0)][string]$User, [int]$Hours = 24, [datetime]$Now = [datetime]::UtcNow)
+
+    $id = Format-UserId $User
+    $since = $Now.ToUniversalTime().AddHours(-$Hours).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    try { $account = Invoke-GraphRead "users/$id`?`$select=id,displayName,userPrincipalName,accountEnabled,usageLocation,assignedLicenses,licenseAssignmentStates" }
+    catch {
+        if ("$($_.Exception.Message)" -notmatch '404|NotFound|ResourceNotFound') { throw }
+        return New-Finding 'NotFound' "There is no account called $User" 'Microsoft says it does not exist' 'Check the spelling, and whether it was deleted in the last 30 days'
+    }
+
+    if ($account.accountEnabled -eq $false) {
+        $c = $script:SignInCodes[50057]
+        New-Finding $c[0] $c[1] 'accountEnabled is false' $c[2]
+    }
+    if (-not @($account.assignedLicenses).Count) {
+        New-Finding 'NoLicence' 'They can sign in, but have no licence, so mail and Teams will not open' 'No licences assigned' 'Add them to the licence group for their team'
+    }
+    foreach ($bad in @($account.licenseAssignmentStates | Where-Object { $_ -and $_.state -match 'Error' })) {
+        $next = switch ($bad.error) {
+            'CountViolation' { 'There are none left. Free one up or buy more' }
+            'ProhibitedInUsageLocationViolation' { "Set their country first. It is '$($account.usageLocation)' now" }
+            'MutuallyExclusiveViolation' { 'Two licences include the same service. Remove one' }
+            'DependencyViolation' { 'It needs another licence first' }
+            default { 'Open the licence page for this person and read the error' }
+        }
+        New-Finding 'LicenceFailed' 'A licence was given but did not take' "$($bad.error)" $next
+    }
+
+    Read-Part 'the sign-in log' 'AuditLog.Read.All, and Entra ID P1' {
+        $log = @(Invoke-GraphRead "auditLogs/signIns?`$filter=userId eq '$($account.id)' and createdDateTime ge $since&`$top=100" | Sort-Object { [datetime]$_.createdDateTime } -Descending)
+        $real = @($log | Where-Object { $_.status.errorCode -notin $script:NormalSteps })
+        if (-not $real.Count) {
+            New-Finding -Level 'Note' -Code 'NoAttempts' -What "Nothing in the log for the last $Hours hours" -Evidence "$($log.Count) entries" `
+                -Next 'New entries can take a few minutes. If they just tried, the name they typed may be a different one'
+            return
+        }
+        # One app can work while another fails, so look at the newest attempt for each.
+        foreach ($app in $real | Group-Object appDisplayName) {
+            $last = $app.Group[0]
+            $code = [int]$last.status.errorCode
+            if ($code -eq 0) { continue }
+            $same = @($app.Group | Where-Object { $_.status.errorCode -eq $code }).Count
+            $known = $script:SignInCodes[$code]
+            if (-not $known) { $known = "Code$code", "$($last.status.failureReason)", "Look up AADSTS$code at https://login.microsoftonline.com/error?code=$code" }
+            $policies = @($last.appliedConditionalAccessPolicies | Where-Object { $_ -and $_.result -eq 'failure' } | ForEach-Object { $_.displayName })
+            $evidence = "$($last.appDisplayName), $same time(s), last at $(([datetime]$last.createdDateTime).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC from $(Format-Place $last)"
+            if ($policies.Count) { $evidence += ". Policy: $($policies -join ', ')" }
+            New-Finding $known[0] $known[1] $evidence $known[2]
+        }
+    }
+}
+
+function Format-Place {
+    param($SignIn)
+    $where = @(); if (Test-Has $SignIn 'location') { $where = @($SignIn.location.city, $SignIn.location.countryOrRegion | Where-Object { $_ }) }
+    "$($SignIn.ipAddress)$(if ($where.Count) { " ($($where -join ', '))" })"
+}
+
+function Get-TakeoverSign {
+    <#
+    .SYNOPSIS
+    Looks for what someone leaves behind after getting into a Microsoft 365 account.
+    .DESCRIPTION
+    A new password doesn't remove any of these. That's why they're the first thing to look for.
+    .EXAMPLE
+    Get-TakeoverSign huda@contoso.com -Since 2026-12-28 | Format-List
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory, Position = 0)][string]$User, [datetime]$Since = [datetime]::UtcNow.AddDays(-7), [string[]]$OurDomains = @())
+
+    $id = Format-UserId $User
+    $account = Invoke-GraphRead "users/$id`?`$select=id,userPrincipalName"
+    if (-not $OurDomains.Count) { $OurDomains = @(($account.userPrincipalName -split '@')[-1]) }
+    $start = $Since.ToUniversalTime()
+
+    Read-Part 'the inbox rules' 'MailboxSettings.Read, signed in as an app. Your own sign-in only reaches your own mailbox' {
+        foreach ($rule in Invoke-GraphRead "users/$id/mailFolders/inbox/messageRules") {
+            if (-not (Test-Has $rule 'actions')) { continue }
+            $to = @(foreach ($how in 'forwardTo', 'redirectTo', 'forwardAsAttachmentTo') {
+                    if (Test-Has $rule.actions $how) { $rule.actions.$how | ForEach-Object { $_.emailAddress.address } }
+                })
+            $outside = @($to | Where-Object { ($_ -split '@')[-1] -notin $OurDomains })
+            $off = if ((Test-Has $rule 'isEnabled') -and -not $rule.isEnabled) { ' (switched off now)' } else { '' }
+            if ($outside.Count) {
+                New-Finding 'MailForwarded' 'A rule sends their mail outside the company' "'$($rule.displayName)' sends to $($outside -join ', ')$off" `
+                    'Ask them on the phone if they made it, not by email. Save a picture of it, then remove it'
+            }
+            elseif ((Test-Has $rule.actions 'permanentDelete') -or (Test-Has $rule.actions 'delete') -or
+                ((Test-Has $rule.actions 'moveToFolder') -and (Test-Has $rule.actions 'markAsRead') -and $rule.actions.markAsRead)) {
+                New-Finding 'MailHidden' 'A rule deletes mail, or files it away as already read' "'$($rule.displayName)'$off" `
+                    'Ask if they made it. Used to hide replies and security warnings'
+            }
+        }
+    }
+
+    Read-Part 'the second-step methods' 'UserAuthenticationMethod.Read.All, and an authentication role' {
+        foreach ($m in Invoke-GraphRead "users/$id/authentication/methods") {
+            # Microsoft uses both spellings, depending on the kind of method.
+            $made = foreach ($n in 'createdDateTime', 'creationDateTime') { if (Test-Has $m $n) { $m.$n } }
+            $kind = "$($m.'@odata.type')" -replace '^#microsoft\.graph\.' -replace 'AuthenticationMethod$'
+            if ($kind -eq 'password') { continue }
+            if (-not $made) {
+                New-Finding -Level 'Note' -Code 'MethodNoDate' -What 'A second-step method without a date' -Evidence "$kind $(Get-Name $m)" -Next 'Read it out and ask if it is theirs'
+            }
+            elseif (([datetime]@($made)[0]).ToUniversalTime() -ge $start) {
+                New-Finding 'NewMethod' 'A second-step method was added recently' "$kind $(Get-Name $m), added $(([datetime]@($made)[0]).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC" `
+                    'If it is not theirs, remove it before resetting the password. Otherwise they can be let back in with it'
+            }
+        }
+    }
+
+    Read-Part 'the apps they allowed' 'Directory.Read.All' {
+        foreach ($g in Invoke-GraphRead "users/$id/oauth2PermissionGrants") {
+            $risky = @("$($g.scope)".Trim() -split '\s+' | Where-Object { $_ -match '^(Mail\.(Read|ReadWrite|Send)|MailboxSettings\.ReadWrite|Files\.Read(Write)?\.All|Contacts\.Read(Write)?)(\.Shared)?$' })
+            if ($risky.Count) {
+                New-Finding 'AppHasAccess' 'They allowed an app to reach their mail, files or contacts' "app $($g.clientId) can use $($risky -join ', ')" `
+                    'Look the app up in Entra. A new password does not stop it. Removing its permission does'
+            }
+        }
+    }
+
+    Read-Part 'the sign-in log' 'AuditLog.Read.All, and Entra ID P1' {
+        $from = $start.AddDays(-14).ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $good = @(Invoke-GraphRead "auditLogs/signIns?`$filter=userId eq '$($account.id)' and createdDateTime ge $from&`$top=100" |
+                Where-Object { $_.status.errorCode -eq 0 -and (Test-Has $_ 'location') -and $_.location.countryOrRegion })
+        $usual = @($good | Where-Object { ([datetime]$_.createdDateTime).ToUniversalTime() -lt $start } | ForEach-Object { $_.location.countryOrRegion } | Sort-Object -Unique)
+        $recent = @($good | Where-Object { ([datetime]$_.createdDateTime).ToUniversalTime() -ge $start })
+        if (-not $usual.Count -and $recent.Count) {
+            New-Finding -Level 'Note' -Code 'NoHistory' -What 'Nothing older to compare with' -Evidence "recent: $(($recent | ForEach-Object { $_.location.countryOrRegion } | Sort-Object -Unique) -join ', ')" -Next 'Ask if they were there'
+        }
+        foreach ($c in $recent | Where-Object { $usual.Count -and $_.location.countryOrRegion -notin $usual } | Group-Object { $_.location.countryOrRegion }) {
+            New-Finding 'NewCountry' 'A successful sign-in from a country they have not used lately' "$($c.Count) from $(Format-Place $c.Group[0]). Usually $($usual -join ', ')" `
+                'Ask if they were travelling or using a VPN'
+        }
+    }
+}
+
+function Get-Name { param($Method) foreach ($n in 'displayName', 'phoneNumber', 'emailAddress') { if (Test-Has $Method $n) { return $Method.$n } } }
+
+Export-ModuleMember -Function Get-SignInProblem, Get-TakeoverSign
