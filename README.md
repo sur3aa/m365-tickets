@@ -2,11 +2,11 @@
 
 [![tests](https://github.com/sur3aa/m365-tickets/actions/workflows/tests.yml/badge.svg)](https://github.com/sur3aa/m365-tickets/actions/workflows/tests.yml)
 
-Two PowerShell commands for two questions a service desk gets about Microsoft 365: **"why can't I sign in?"** and **"was I hacked?"** Both only read.
+Three PowerShell commands for three questions a service desk gets about Microsoft 365: **"why can't I sign in?"**, **"why is my laptop blocked?"** and **"was I hacked?"** All three only read.
 
 ![A password reset doesn't remove what an attacker left behind](img/takeover.png)
 
-> **Tested without Microsoft.** I don't have a company tenant to test on. The 21 tests use a pretend Microsoft Graph that answers in the shapes Microsoft documents. Try it on a test account before you rely on it.
+> **Tested without Microsoft.** I don't have a company tenant to test on. The 32 tests use a pretend Microsoft Graph that answers in the shapes Microsoft documents. Try it on a test account before you rely on it.
 
 ## "Why can't I sign in?"
 
@@ -20,6 +20,21 @@ Next     : Do not turn the policy off. Show its owner this sign-in and ask what 
 ```
 
 It checks the account, its licences, and the newest sign-in to each app. So one broken app isn't hidden by another that works, and a wrong password from this morning isn't reported once they're in. It explains 13 sign-in errors in plain words and links to Microsoft's page for the rest.
+
+## "Why is my laptop blocked?"
+
+When the answer above is `DeviceNotCompliant`, this asks Intune which rule the device fails:
+
+```console
+PS> Get-DeviceProblem huda@contoso.com | Format-List Code, What, Evidence, Next
+
+Code     : RuleFailed
+What     : BitLocker was off when Windows started
+Evidence : LT-07 (Windows 10.0.26100), rule bitLockerEnabled in 'Laptops', last synced 2027-01-10 08:00 UTC
+Next     : Check BitLocker. If it is on now, restart: Windows only measures it at start-up
+```
+
+It looks at the last sync first. A device that has been quiet for 30 days fails because of that, and its other answers are just as old. It also says when two policies ask for different things, because then there is nothing to fix on the laptop.
 
 ## "Was I hacked?"
 
@@ -45,7 +60,7 @@ Each one can be innocent, so the answer always includes what to ask the person. 
 Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
 git clone https://github.com/sur3aa/m365-tickets
 Import-Module ./m365-tickets/M365Tickets
-Connect-MgGraph -Scopes User.Read.All, AuditLog.Read.All, UserAuthenticationMethod.Read.All, Directory.Read.All
+Connect-MgGraph -Scopes User.Read.All, AuditLog.Read.All, UserAuthenticationMethod.Read.All, Directory.Read.All, DeviceManagementManagedDevices.Read.All
 ```
 
 These permissions only read, but they read a lot, so an administrator has to approve them. [Each one, and what it's for](docs/permissions.md).
@@ -56,6 +71,7 @@ If a permission or licence is missing, you get `NotChecked` for that part and th
 
 - The sign-in log needs Entra ID P1. Without it you get `NotChecked`.
 - Inbox rules of other people need an app sign-in. Your own account can only read your own mailbox, even as an administrator.
+- Devices need Intune. The advice for each rule is written for Windows. For other systems you get the rule's name.
 - It doesn't look at delegated mailboxes, Teams or SharePoint.
 - It finds signs. It can't prove that nobody got in.
 

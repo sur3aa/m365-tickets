@@ -25,7 +25,7 @@ $script:SignInCodes = @{
 $script:NormalSteps = 50140, 50097
 
 # The rules in a Windows compliance policy, by the name Microsoft gives each one.
-# https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10compliancepolicy
+# https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10compliancepolicy?view=graph-rest-beta
 # The restart advice: https://learn.microsoft.com/intune/device-security/compliance/ref-windows-settings
 $script:DeviceRules = @{
     bitLockerEnabled         = 'BitLocker was off when Windows started', 'Check BitLocker. If it is on now, restart: Windows only measures it at start-up'
@@ -33,6 +33,10 @@ $script:DeviceRules = @{
     secureBootEnabled        = 'Secure Boot is off', 'It is turned on in the BIOS. Have the BitLocker recovery key ready first, because changing it can ask for the key'
     osMinimumVersion         = 'The system is too old', 'Run updates, restart, then sync'
     osMaximumVersion         = 'The system is newer than the rule allows', 'Do not go back a version. Ask the policy owner to raise the limit'
+    antivirusRequired        = 'Windows sees no working antivirus', 'Open Windows Security and read what it says about virus protection'
+    rtpEnabled               = 'Real-time protection is off', 'Turn it on in Windows Security. If it will not stay on, treat it as a possible infection'
+    signatureOutOfDate       = 'The antivirus is out of date', 'Update it in Windows Security, then sync'
+    activeFirewallRequired   = 'The Windows firewall is off', 'Turn it on. If it went off by itself, find out what did it'
     passwordRequired         = 'There is no password on the device', 'Have them set one, then sync'
     passwordMinimumLength    = 'The device password is too short', 'Have them set a longer one, then sync'
 }
@@ -155,6 +159,7 @@ function Get-DeviceProblem {
     param([Parameter(Mandatory, Position = 0)][string]$User, [int]$ValidDays = 30, [datetime]$Now = [datetime]::UtcNow)
 
     $id = Format-UserId $User
+    $when = @{ ValidDays = $ValidDays; Now = $Now }
     Read-Part 'their devices' 'DeviceManagementManagedDevices.Read.All, and an Intune licence' {
         $devices = @(Invoke-GraphRead "users/$id/managedDevices")
         if (-not $devices.Count) {
@@ -163,7 +168,7 @@ function Get-DeviceProblem {
         }
         foreach ($device in $devices) {
             # One device that can't be read must not hide the others.
-            Read-Part "the rules for $($device.deviceName)" 'DeviceManagementManagedDevices.Read.All' { Get-OneDevice $device $ValidDays $Now }
+            Read-Part "the rules for $($device.deviceName)" 'DeviceManagementManagedDevices.Read.All' { Get-OneDevice $device @when }
         }
     }
 }
