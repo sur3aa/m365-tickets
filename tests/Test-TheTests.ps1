@@ -51,4 +51,5 @@ try {
 }
 finally { Remove-Item $copy -Recurse -Force }
 "$($breaks.Count - $missed) of $($breaks.Count) noticed"
-if ($missed) { exit 1 }
+# Pester leaves the last broken run behind as the exit code, so say which one counts.
+exit [int][bool]$missed

@@ -75,7 +75,7 @@ If a permission or licence is missing, you get `NotChecked` for that part and th
 - It doesn't look at delegated mailboxes, Teams or SharePoint.
 - It finds signs. It can't prove that nobody got in.
 
-Tests run in Windows PowerShell 5.1 and PowerShell 7. Then [a script](tests/Test-TheTests.ps1) breaks the module 19 ways, one at a time, to check that the tests notice. The first time, they missed one. [Design notes](docs/design.md).
+Tests run in Windows PowerShell 5.1 and PowerShell 7. Then [a script](tests/Test-TheTests.ps1) breaks the module 19 ways (18 in PowerShell 7), one at a time, to check that the tests notice. The first time, they missed one. [Design notes](docs/design.md).
 
 ## Licence
 
