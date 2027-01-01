@@ -1,4 +1,5 @@
-# Two questions a service desk gets about Microsoft 365: "why can't I sign in?" and "was I hacked?"
+# Three questions a service desk gets about Microsoft 365: "why can't I sign in?", "why is my laptop
+# blocked?" and "was I hacked?"
 # Everything here only reads. Sign in first with Connect-MgGraph. The README lists the permissions.
 
 Set-StrictMode -Version 2.0
@@ -15,13 +16,26 @@ $script:SignInCodes = @{
     50079  = 'MfaNotSetUp', 'They have to set up a second step first', 'Send them to https://aka.ms/mfasetup, or give a Temporary Access Pass'
     50105  = 'NotAssigned', 'They have not been given this app', 'Find out which group gives the app, and ask its owner'
     50126  = 'WrongPassword', 'The user name or password was wrong', 'Check Caps Lock and the keyboard language, then reset the password after checking who they are'
-    53000  = 'DeviceNotCompliant', 'The device does not meet the company rules', 'Open the device in Intune and see which rule it fails'
+    53000  = 'DeviceNotCompliant', 'The device does not meet the company rules', 'Run Get-DeviceProblem for them. It names the rule the device fails'
     53001  = 'DeviceNotJoined', 'The device is not joined to the company', 'Have them use a company device, or join this one if that is allowed'
     53003  = 'BlockedByPolicy', 'A Conditional Access policy blocked it', 'Do not turn the policy off. Show its owner this sign-in and ask what should happen'
     500121 = 'MfaFailed', 'The second step was refused, or it timed out', 'Ask if they pressed Deny. If they did not start the sign-in, treat the password as stolen'
 }
 # Part of a normal sign-in, not a failure: "stay signed in?" and the device proving itself.
 $script:NormalSteps = 50140, 50097
+
+# The rules in a Windows compliance policy, by the name Microsoft gives each one.
+# https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10compliancepolicy
+# The restart advice: https://learn.microsoft.com/intune/device-security/compliance/ref-windows-settings
+$script:DeviceRules = @{
+    bitLockerEnabled         = 'BitLocker was off when Windows started', 'Check BitLocker. If it is on now, restart: Windows only measures it at start-up'
+    storageRequireEncryption = 'The disk is not encrypted', 'Turn on BitLocker and let it finish. It may need a restart before Intune agrees'
+    secureBootEnabled        = 'Secure Boot is off', 'It is turned on in the BIOS. Have the BitLocker recovery key ready first, because changing it can ask for the key'
+    osMinimumVersion         = 'The system is too old', 'Run updates, restart, then sync'
+    osMaximumVersion         = 'The system is newer than the rule allows', 'Do not go back a version. Ask the policy owner to raise the limit'
+    passwordRequired         = 'There is no password on the device', 'Have them set one, then sync'
+    passwordMinimumLength    = 'The device password is too short', 'Have them set a longer one, then sync'
+}
 
 function Invoke-GraphRead {
     <# The only place that talks to Microsoft. GET only, follows pages, and waits when told to. #>
@@ -130,6 +144,82 @@ function Get-SignInProblem {
     }
 }
 
+function Get-DeviceProblem {
+    <#
+    .SYNOPSIS
+    Says which company rule someone's device fails in Intune, and what to do about it.
+    .EXAMPLE
+    Get-DeviceProblem huda@contoso.com | Format-List
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory, Position = 0)][string]$User, [int]$ValidDays = 30, [datetime]$Now = [datetime]::UtcNow)
+
+    $id = Format-UserId $User
+    Read-Part 'their devices' 'DeviceManagementManagedDevices.Read.All, and an Intune licence' {
+        $devices = @(Invoke-GraphRead "users/$id/managedDevices")
+        if (-not $devices.Count) {
+            New-Finding -Level 'Note' -Code 'NoDevices' -What 'Intune has no device for them' -Evidence '0 devices' `
+                -Next 'If the company only allows managed devices, they need one, or need to enrol this one'
+        }
+        foreach ($device in $devices) {
+            # One device that can't be read must not hide the others.
+            Read-Part "the rules for $($device.deviceName)" 'DeviceManagementManagedDevices.Read.All' { Get-OneDevice $device $ValidDays $Now }
+        }
+    }
+}
+
+function Get-OneDevice {
+    param($Device, [int]$ValidDays, [datetime]$Now)
+    $name = "$($Device.deviceName) ($($Device.operatingSystem) $($Device.osVersion))"
+    $sync = ([datetime]$Device.lastSyncDateTime).ToUniversalTime()
+    # Intune writes the year 1 for a device that has never reported.
+    $days = [math]::Floor(($Now.ToUniversalTime() - $sync).TotalDays)
+    $seen = if ($sync.Year -lt 2000) { 'never synced' } else { "last synced $($sync.ToString('yyyy-MM-dd HH:mm')) UTC" }
+
+    if ($days -ge $ValidDays) {
+        # Its other answers are as old as that sync, so they would send someone to fix the wrong thing.
+        return New-Finding 'DeviceSilent' "The device has not reported for $ValidDays days or more" "$name, $seen" `
+            'Connect it to the internet and press Sync in the Company Portal. Look at the other rules after that'
+    }
+    if ($Device.complianceState -eq 'compliant') {
+        return New-Finding -Level 'Note' -Code 'DeviceFine' -What 'Intune says this device meets the rules' -Evidence "$name, $seen" `
+            -Next 'If it is still blocked, check they are using this device, and a browser that is signed in to the work account'
+    }
+
+    $failed = @{}
+    foreach ($policy in Invoke-GraphRead "deviceManagement/managedDevices/$($Device.id)/deviceCompliancePolicyStates") {
+        if ($policy.state -notin 'nonCompliant', 'error', 'conflict') { continue }
+        foreach ($rule in Invoke-GraphRead "deviceManagement/managedDevices/$($Device.id)/deviceCompliancePolicyStates/$($policy.id)/settingStates") {
+            if ($rule.state -notin 'nonCompliant', 'error', 'conflict') { continue }
+            # The same rule is listed once for each policy and each person who signed in. It is one thing to fix.
+            $key = "$($rule.setting)|$($rule.state)"
+            if (-not $failed.ContainsKey($key)) { $failed[$key] = [pscustomobject]@{ Rule = $rule; Policies = @() } }
+            if ($policy.displayName -notin $failed[$key].Policies) { $failed[$key].Policies += $policy.displayName }
+        }
+    }
+    foreach ($key in $failed.Keys | Sort-Object) {
+        $rule = $failed[$key].Rule
+        $short = ("$($rule.setting)" -split '\.')[-1]
+        $known = $script:DeviceRules[$short]
+        $value = if ((Test-Has $rule 'currentValue') -and "$($rule.currentValue)") { ". It has: $($rule.currentValue)" } else { '' }
+        $evidence = "$name, rule $short in '$($failed[$key].Policies -join "', '")'$value, $seen"
+        if ($rule.state -eq 'conflict') {
+            New-Finding 'RulesConflict' 'Two policies ask for different things' $evidence 'Nothing to fix on the device. Show this to whoever owns the policies'
+        }
+        elseif ($rule.state -eq 'error') {
+            New-Finding 'RuleError' 'Intune could not check a rule' $evidence "Sync and wait. If it stays, look up error $($rule.errorCode)"
+        }
+        elseif ($known) { New-Finding 'RuleFailed' $known[0] $evidence $known[1] }
+        else { New-Finding 'RuleFailed' "It fails the rule '$short'" $evidence 'Open this rule in the policy to see what it asks for' }
+    }
+    if (-not $failed.Count) {
+        New-Finding 'NoReason' "Intune calls it '$($Device.complianceState)' without naming a rule" "$name, $seen" 'Sync it and look again. Also check that a compliance policy is assigned to it'
+    }
+    elseif ($Device.complianceState -eq 'inGracePeriod') {
+        New-Finding -Level 'Note' -Code 'GracePeriod' -What 'It still works for now' -Evidence "until $(([datetime]$Device.complianceGracePeriodExpirationDateTime).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC" -Next 'Fix it before then, or they will be blocked'
+    }
+}
+
 function Format-Place {
     param($SignIn)
     $where = @(); if (Test-Has $SignIn 'location') { $where = @($SignIn.location.city, $SignIn.location.countryOrRegion | Where-Object { $_ }) }
@@ -217,4 +307,4 @@ function Get-TakeoverSign {
 
 function Get-Name { param($Method) foreach ($n in 'displayName', 'phoneNumber', 'emailAddress') { if (Test-Has $Method $n) { return $Method.$n } } }
 
-Export-ModuleMember -Function Get-SignInProblem, Get-TakeoverSign
+Export-ModuleMember -Function Get-SignInProblem, Get-DeviceProblem, Get-TakeoverSign

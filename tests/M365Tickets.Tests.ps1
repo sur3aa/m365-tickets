@@ -108,6 +108,81 @@ Describe 'Why someone cannot sign in' {
     }
 }
 
+Describe 'Why a device is blocked' {
+    BeforeAll {
+        function New-Device($Name, $State, $Sync = '2027-01-10T08:00:00Z') {
+            '{{"id":"{0}","deviceName":"{0}","operatingSystem":"Windows","osVersion":"10.0.26100","complianceState":"{1}","lastSyncDateTime":"{2}","complianceGracePeriodExpirationDateTime":"2027-01-12T08:00:00Z"}}' -f $Name, $State, $Sync
+        }
+        function New-Rule($Setting, $State = 'nonCompliant', $Value = '') {
+            '{{"setting":"Windows10CompliancePolicy.{0}","state":"{1}","currentValue":"{2}","errorCode":5}}' -f $Setting, $State, $Value
+        }
+    }
+    BeforeEach {
+        $script:World.Clear()
+        $script:World['users/huda%40contoso.com/managedDevices'] = "[$(New-Device 'LT-07' 'noncompliant')]"
+        $script:World['LT-07/deviceCompliancePolicyStates'] = '[{"id":"p1","displayName":"Laptops","state":"nonCompliant"},{"id":"p2","displayName":"Phones","state":"compliant"}]'
+        $script:World['p1/settingStates'] = "[$(New-Rule 'bitLockerEnabled'),$(New-Rule 'secureBootEnabled' 'compliant')]"
+    }
+
+    It 'names the rule, the policy and the restart BitLocker needs' {
+        $f = Get-DeviceProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'RuleFailed'
+        $f.Evidence | Should -BeLike "LT-07*bitLockerEnabled in 'Laptops'*"
+        $f.Next | Should -BeLike '*restart*'
+    }
+
+    It 'shows the value the device has' {
+        $script:World['p1/settingStates'] = "[$(New-Rule 'osMinimumVersion' 'nonCompliant' '10.0.19045')]"
+        (Get-DeviceProblem huda@contoso.com -Now $Now).Evidence | Should -BeLike '*It has: 10.0.19045*'
+    }
+
+    It 'reports a rule once when two policies have it' {
+        $script:World['LT-07/deviceCompliancePolicyStates'] = '[{"id":"p1","displayName":"Laptops","state":"nonCompliant"},{"id":"p3","displayName":"Finance","state":"nonCompliant"}]'
+        $script:World['p3/settingStates'] = "[$(New-Rule 'bitLockerEnabled')]"
+        $f = @(Get-DeviceProblem huda@contoso.com -Now $Now)
+        $f.Count | Should -Be 1
+        $f[0].Evidence | Should -BeLike "*'Laptops', 'Finance'*"
+    }
+
+    It 'does not blame the device when policies disagree' {
+        $script:World['p1/settingStates'] = "[$(New-Rule 'passwordMinimumLength' 'conflict')]"
+        Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'RulesConflict'
+    }
+
+    It 'gives the name of a rule it does not know' {
+        $script:World['p1/settingStates'] = "[$(New-Rule 'somethingNew')]"
+        (Get-DeviceProblem huda@contoso.com -Now $Now).What | Should -BeLike '*somethingNew*'
+    }
+
+    It 'asks for a sync first when the device went quiet (<Sync>)' -TestCases @(@{ Sync = '2026-12-01T08:00:00Z' }, @{ Sync = '0001-01-01T00:00:00Z' }) {
+        $script:World['users/huda%40contoso.com/managedDevices'] = "[$(New-Device 'LT-07' 'noncompliant' $Sync)]"
+        Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'DeviceSilent'
+    }
+
+    It 'says how long is left in the grace period' {
+        $script:World['users/huda%40contoso.com/managedDevices'] = "[$(New-Device 'LT-07' 'inGracePeriod')]"
+        $f = Get-DeviceProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'RuleFailed,GracePeriod'
+        $f[1].Evidence | Should -Be 'until 2027-01-12 08:00 UTC'
+    }
+
+    It 'still checks the second device when the first may not be read' {
+        $script:World['users/huda%40contoso.com/managedDevices'] = "[$(New-Device 'LT-07' 'noncompliant'),$(New-Device 'LT-08' 'compliant')]"
+        $script:World['LT-07/deviceCompliancePolicyStates'] = 'deny'
+        Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'NotChecked,DeviceFine'
+    }
+
+    It 'admits it when Intune gives no reason' {
+        $script:World['LT-07/deviceCompliancePolicyStates'] = '[]'
+        Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'NoReason'
+    }
+
+    It 'says so when they have no device' {
+        $script:World['users/huda%40contoso.com/managedDevices'] = '[]'
+        Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'NoDevices'
+    }
+}
+
 Describe 'What someone left behind' {
     BeforeEach {
         $script:World.Clear()
