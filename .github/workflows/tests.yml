@@ -7,13 +7,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         shell: [powershell, pwsh]
     defaults:
       run:
         shell: ${{ matrix.shell }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # PowerShell 7 fetches the tools for both versions, because the installer hangs in 5.1.
       - name: Get test tools
         shell: pwsh
@@ -32,3 +33,7 @@ jobs:
           $PSVersionTable.PSVersion.ToString()
           Import-Module ./tools/Pester/5.7.1/Pester.psd1
           Invoke-Pester tests -Output Detailed -CI
+      - name: Break the module on purpose
+        run: |
+          Import-Module ./tools/Pester/5.7.1/Pester.psd1
+          ./tests/Test-TheTests.ps1
