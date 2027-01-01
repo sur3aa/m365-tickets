@@ -9,7 +9,6 @@ $breaks = @(
     @('A refused log looks clean', "New-Finding -Level 'NotChecked' -Code 'NotChecked'", "`$null = New-Finding -Level 'NotChecked' -Code 'NotChecked'"),
     @('Only the first page is read', "if (`$items.Count -lt `$Limit -and", 'if ($false -and'),
     @('It gives up when Microsoft is busy', '$try -ge 4', '$try -ge 1'),
-    @('A name with an apostrophe breaks the address', ".Replace(`"'`", '%27')", ''),
     @('A device that went quiet is judged on old answers', 'if ($days -ge $ValidDays)', 'if ($false)'),
     @('Rules the device passes are reported too', "if (`$rule.state -notin 'nonCompliant', 'error', 'conflict') { continue }", ''),
     @('Policies the device passes are opened too', "if (`$policy.state -notin 'nonCompliant', 'error', 'conflict') { continue }", ''),
@@ -23,6 +22,9 @@ $breaks = @(
     @('Old second-step methods count as new', '.ToUniversalTime() -ge $start) {', '.Year -gt 1) {'),
     @('A failed sign-in from abroad counts as a break-in', '$_.status.errorCode -eq 0 -and (Test-Has', '(Test-Has')
 )
+# PowerShell 7 does this one by itself, so only 5.1 can notice.
+if ($PSVersionTable.PSVersion.Major -lt 6) { $breaks += , @('A name with an apostrophe breaks the address', ".Replace(`"'`", '%27')", '') }
+
 $root = Split-Path $PSScriptRoot
 $copy = Join-Path ([IO.Path]::GetTempPath()) "m365-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory $copy | Out-Null

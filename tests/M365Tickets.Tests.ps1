@@ -149,6 +149,13 @@ Describe 'Why a device is blocked' {
         Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'RulesConflict'
     }
 
+    It 'does not say a rule failed when Intune could not check it' {
+        $script:World['deviceCompliancePolicyStates/p1/settingStates'] = "[$(New-Rule 'bitLockerEnabled' 'error')]"
+        $f = Get-DeviceProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'RuleError'
+        $f.Next | Should -BeLike '*error 5*'
+    }
+
     It 'gives the name of a rule it does not know' {
         $script:World['deviceCompliancePolicyStates/p1/settingStates'] = "[$(New-Rule 'somethingNew')]"
         (Get-DeviceProblem huda@contoso.com -Now $Now).What | Should -BeLike '*somethingNew*'
