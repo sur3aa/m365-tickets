@@ -121,7 +121,7 @@ Describe 'Why a device is blocked' {
         $script:World.Clear()
         $script:World['users/huda%40contoso.com/managedDevices'] = "[$(New-Device 'LT-07' 'noncompliant')]"
         $script:World['LT-07/deviceCompliancePolicyStates'] = '[{"id":"p1","displayName":"Laptops","state":"nonCompliant"},{"id":"p2","displayName":"Phones","state":"compliant"}]'
-        $script:World['p1/settingStates'] = "[$(New-Rule 'bitLockerEnabled'),$(New-Rule 'secureBootEnabled' 'compliant')]"
+        $script:World['deviceCompliancePolicyStates/p1/settingStates'] = "[$(New-Rule 'bitLockerEnabled'),$(New-Rule 'secureBootEnabled' 'compliant')]"
     }
 
     It 'names the rule, the policy and the restart BitLocker needs' {
@@ -132,25 +132,25 @@ Describe 'Why a device is blocked' {
     }
 
     It 'shows the value the device has' {
-        $script:World['p1/settingStates'] = "[$(New-Rule 'osMinimumVersion' 'nonCompliant' '10.0.19045')]"
+        $script:World['deviceCompliancePolicyStates/p1/settingStates'] = "[$(New-Rule 'osMinimumVersion' 'nonCompliant' '10.0.19045')]"
         (Get-DeviceProblem huda@contoso.com -Now $Now).Evidence | Should -BeLike '*It has: 10.0.19045*'
     }
 
     It 'reports a rule once when two policies have it' {
         $script:World['LT-07/deviceCompliancePolicyStates'] = '[{"id":"p1","displayName":"Laptops","state":"nonCompliant"},{"id":"p3","displayName":"Finance","state":"nonCompliant"}]'
-        $script:World['p3/settingStates'] = "[$(New-Rule 'bitLockerEnabled')]"
+        $script:World['deviceCompliancePolicyStates/p3/settingStates'] = "[$(New-Rule 'bitLockerEnabled')]"
         $f = @(Get-DeviceProblem huda@contoso.com -Now $Now)
         $f.Count | Should -Be 1
         $f[0].Evidence | Should -BeLike "*'Laptops', 'Finance'*"
     }
 
     It 'does not blame the device when policies disagree' {
-        $script:World['p1/settingStates'] = "[$(New-Rule 'passwordMinimumLength' 'conflict')]"
+        $script:World['deviceCompliancePolicyStates/p1/settingStates'] = "[$(New-Rule 'passwordMinimumLength' 'conflict')]"
         Get-Codes (Get-DeviceProblem huda@contoso.com -Now $Now) | Should -Be 'RulesConflict'
     }
 
     It 'gives the name of a rule it does not know' {
-        $script:World['p1/settingStates'] = "[$(New-Rule 'somethingNew')]"
+        $script:World['deviceCompliancePolicyStates/p1/settingStates'] = "[$(New-Rule 'somethingNew')]"
         (Get-DeviceProblem huda@contoso.com -Now $Now).What | Should -BeLike '*somethingNew*'
     }
 
