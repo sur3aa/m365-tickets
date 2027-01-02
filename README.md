@@ -6,7 +6,7 @@ Three PowerShell commands for three questions a service desk gets about Microsof
 
 ![A password reset doesn't remove what an attacker left behind](img/takeover.png)
 
-> **Tested without Microsoft.** I don't have a company tenant to test on. The 33 tests use a pretend Microsoft Graph that answers in the shapes Microsoft documents. Try it on a test account before you rely on it.
+> **Tested without Microsoft.** I don't have a company tenant to test on. The 53 tests use a pretend Microsoft Graph that answers in the shapes Microsoft documents. Try it on a test account before you rely on it.
 
 ## "Why can't I sign in?"
 
@@ -49,8 +49,10 @@ Resetting the password isn't enough, because it doesn't remove these:
 | Inbox rules that send mail outside the company | They keep getting a copy |
 | Rules that delete mail or file it as read | They hide replies and warnings |
 | A second-step method added recently | It can be a way back in |
-| Apps allowed to read mail, files or contacts | Their access doesn't use the password |
+| Apps allowed to read mail, files or contacts, including old mail programs (IMAP, POP, EWS) | Their access doesn't use the password |
 | A successful sign-in from a new country | It may be how they got in |
+
+Does the company have more than one mail domain? Add `-OurDomains contoso.com, contoso.ly`, or a rule that forwards to a colleague counts as outside.
 
 Each one can be innocent, so the answer always includes what to ask the person. [What to do next, in order](docs/takeover.md).
 
@@ -65,17 +67,20 @@ Connect-MgGraph -Scopes User.Read.All, AuditLog.Read.All, UserAuthenticationMeth
 
 These permissions only read, but they read a lot, so an administrator has to approve them. [Each one, and what it's for](docs/permissions.md).
 
-If a permission or licence is missing, you get `NotChecked` for that part and the rest still runs. A log nobody could open is never reported as clean.
+If a permission or licence is missing, you get `NotChecked` for that part and the rest still runs. A log nobody could open is never reported as clean, and neither is one that was only partly read.
 
 ## Limits
 
 - The sign-in log needs Entra ID P1. Without it you get `NotChecked`.
 - Inbox rules of other people need an app sign-in. Your own account can only read your own mailbox, even as an administrator.
 - Devices need Intune. The advice for each rule is written for Windows. For other systems you get the rule's name.
+- Microsoft keeps the sign-in log for 30 days. Ask about longer and you get `NotChecked` for the rest.
+- The log only has sign-ins where the person did something. An app that keeps working in the background with a stolen session isn't in it.
+- Forwarding can also be set on the mailbox itself, without a rule. This can't see it. In Exchange Online PowerShell: `Get-Mailbox huda@contoso.com | Format-List Forwarding*, DeliverToMailboxAndForward`.
 - It doesn't look at delegated mailboxes, Teams or SharePoint.
 - It finds signs. It can't prove that nobody got in.
 
-Tests run in Windows PowerShell 5.1 and PowerShell 7. Then [a script](tests/Test-TheTests.ps1) breaks the module 19 ways (18 in PowerShell 7), one at a time, to check that the tests notice. The first time, they missed one. [Design notes](docs/design.md).
+Tests run in Windows PowerShell 5.1 and PowerShell 7. Then [a script](tests/Test-TheTests.ps1) breaks the module 28 ways (27 in PowerShell 7), one at a time, to check that the tests notice. [Design notes](docs/design.md).
 
 ## Licence
 

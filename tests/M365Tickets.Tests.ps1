@@ -310,7 +310,7 @@ Describe 'Faults in v1.1.0' {
         $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T11:00:00Z' 53003)]" -replace ',"appliedConditionalAccessPolicies":\[\]'
         $f = Get-SignInProblem huda@contoso.com -Now $Now
         Get-Codes $f | Should -Be 'BlockedByPolicy'
-        $f.Evidence | Should -BeLike '*Policy.Read.ConditionalAccess*'
+        $f.Evidence | Should -BeLike '*Security Reader*'
     }
 
     It '<Command> says a mistyped name does not exist, instead of blaming a permission' -TestCases @(@{ Command = 'Get-DeviceProblem' }, @{ Command = 'Get-TakeoverSign' }) {
