@@ -42,8 +42,8 @@ $script:DeviceRules = @{
 }
 
 function Invoke-GraphRead {
-    <# The only place that talks to Microsoft. GET only, follows pages, and waits when told to. #>
-    param([Parameter(Mandatory)][string]$Uri, [int]$Limit = 1000)
+    <# The only place that talks to Microsoft. GET only, follows pages, waits when told to, and never stops early in silence. #>
+    param([Parameter(Mandatory)][string]$Uri, [int]$Limit = 20000)
     $items = New-Object System.Collections.Generic.List[object]
     $next = "https://graph.microsoft.com/v1.0/$Uri"
     while ($next) {
@@ -58,12 +58,21 @@ function Invoke-GraphRead {
         }
         if (-not (Test-Has $answer 'value')) { return $answer }
         foreach ($one in $answer.value) { $items.Add($one) }
-        $next = if ($items.Count -lt $Limit -and (Test-Has $answer '@odata.nextLink')) { $answer.'@odata.nextLink' } else { $null }
+        $next = if (Test-Has $answer '@odata.nextLink') { $answer.'@odata.nextLink' } else { $null }
+        if ($next -and $items.Count -ge $Limit) { throw "There are more than $Limit entries, so not all of them were read" }
     }
     $items
 }
 
 function Test-Has { param($Object, [string]$Name) $null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name] -and $null -ne $Object.$Name }
+
+function Test-Missing { param($Problem) "$($Problem.Exception.Message)" -match '404|NotFound' }
+
+function New-NotFound {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'It only builds an object')]
+    param([string]$User)
+    New-Finding 'NotFound' "There is no account called $User" 'Microsoft says it does not exist' 'Check the spelling, and whether it was deleted in the last 30 days'
+}
 
 function Format-UserId {
     param([string]$User)
@@ -83,8 +92,9 @@ function Read-Part {
     param([string]$Name, [string]$Needs, [scriptblock]$Do)
     try { & $Do }
     catch {
+        $fix = if ("$($_.Exception.Message)" -like 'There are more than*') { 'Ask about a shorter time' } else { "This needs $Needs" }
         New-Finding -Level 'NotChecked' -Code 'NotChecked' -What "Could not read $Name" `
-            -Evidence "$($_.Exception.Message)" -Next "This needs $Needs. Until then it is unknown, not clean"
+            -Evidence "$($_.Exception.Message)" -Next "$fix. Until then it is unknown, not clean"
     }
 }
 
@@ -102,8 +112,8 @@ function Get-SignInProblem {
     $since = $Now.ToUniversalTime().AddHours(-$Hours).ToString('yyyy-MM-ddTHH:mm:ssZ')
     try { $account = Invoke-GraphRead "users/$id`?`$select=id,displayName,userPrincipalName,accountEnabled,usageLocation,assignedLicenses,licenseAssignmentStates" }
     catch {
-        if ("$($_.Exception.Message)" -notmatch '404|NotFound|ResourceNotFound') { throw }
-        return New-Finding 'NotFound' "There is no account called $User" 'Microsoft says it does not exist' 'Check the spelling, and whether it was deleted in the last 30 days'
+        if (-not (Test-Missing $_)) { throw }
+        return New-NotFound $User
     }
 
     if ($account.accountEnabled -eq $false) {
@@ -111,7 +121,7 @@ function Get-SignInProblem {
         New-Finding $c[0] $c[1] 'accountEnabled is false' $c[2]
     }
     if (-not @($account.assignedLicenses).Count) {
-        New-Finding 'NoLicence' 'They can sign in, but have no licence, so mail and Teams will not open' 'No licences assigned' 'Add them to the licence group for their team'
+        New-Finding 'NoLicence' 'They have no licence, so mail and Teams will not open' 'No licences assigned' 'Add them to the licence group for their team'
     }
     foreach ($bad in @($account.licenseAssignmentStates | Where-Object { $_ -and $_.state -match 'Error' })) {
         $next = switch ($bad.error) {
@@ -137,12 +147,21 @@ function Get-SignInProblem {
             $last = $app.Group[0]
             $code = [int]$last.status.errorCode
             if ($code -eq 0) { continue }
+            # The log is the past. The account itself says how it is now.
+            if ($code -eq 50057) {
+                if ($account.accountEnabled -ne $false) {
+                    New-Finding -Level 'Note' -Code 'WasDisabled' -What 'The account was switched off when they last tried. It is on now' -Evidence "$($last.appDisplayName)" -Next 'Ask them to try again'
+                }
+                continue
+            }
             $same = @($app.Group | Where-Object { $_.status.errorCode -eq $code }).Count
             $known = $script:SignInCodes[$code]
             if (-not $known) { $known = "Code$code", "$($last.status.failureReason)", "Look up AADSTS$code at https://login.microsoftonline.com/error?code=$code" }
-            $policies = @($last.appliedConditionalAccessPolicies | Where-Object { $_ -and $_.result -eq 'failure' } | ForEach-Object { $_.displayName })
+            # Microsoft leaves the policies out when this sign-in may not see them.
+            $policies = @(if (Test-Has $last 'appliedConditionalAccessPolicies') { $last.appliedConditionalAccessPolicies }) | Where-Object { $_ -and $_.result -eq 'failure' } | ForEach-Object { $_.displayName }
             $evidence = "$($last.appDisplayName), $same time(s), last at $(([datetime]$last.createdDateTime).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC from $(Format-Place $last)"
-            if ($policies.Count) { $evidence += ". Policy: $($policies -join ', ')" }
+            if ($policies) { $evidence += ". Policy: $($policies -join ', ')" }
+            elseif ($code -eq 53003) { $evidence += '. Microsoft did not name the policy. That needs a role such as Security Reader, or Policy.Read.ConditionalAccess for an app' }
             New-Finding $known[0] $known[1] $evidence $known[2]
         }
     }
@@ -161,7 +180,11 @@ function Get-DeviceProblem {
     $id = Format-UserId $User
     $when = @{ ValidDays = $ValidDays; Now = $Now }
     Read-Part 'their devices' 'DeviceManagementManagedDevices.Read.All, and an Intune licence' {
-        $devices = @(Invoke-GraphRead "users/$id/managedDevices")
+        try { $devices = @(Invoke-GraphRead "users/$id/managedDevices") }
+        catch {
+            if (-not (Test-Missing $_)) { throw }
+            return New-NotFound $User
+        }
         if (-not $devices.Count) {
             New-Finding -Level 'Note' -Code 'NoDevices' -What 'Intune has no device for them' -Evidence '0 devices' `
                 -Next 'If the company only allows managed devices, they need one, or need to enrol this one'
@@ -241,12 +264,17 @@ function Get-TakeoverSign {
     Get-TakeoverSign huda@contoso.com -Since 2026-12-28 | Format-List
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory, Position = 0)][string]$User, [datetime]$Since = [datetime]::UtcNow.AddDays(-7), [string[]]$OurDomains = @())
+    param([Parameter(Mandatory, Position = 0)][string]$User, [datetime]$Since = [datetime]::UtcNow.AddDays(-7), [string[]]$OurDomains = @(), [datetime]$Now = [datetime]::UtcNow)
 
     $id = Format-UserId $User
-    $account = Invoke-GraphRead "users/$id`?`$select=id,userPrincipalName"
+    try { $account = Invoke-GraphRead "users/$id`?`$select=id,userPrincipalName" }
+    catch {
+        if (-not (Test-Missing $_)) { throw }
+        return New-NotFound $User
+    }
     if (-not $OurDomains.Count) { $OurDomains = @(($account.userPrincipalName -split '@')[-1]) }
     $start = $Since.ToUniversalTime()
+    $logBegins = $Now.ToUniversalTime().AddDays(-30)
 
     Read-Part 'the inbox rules' 'MailboxSettings.Read, signed in as an app. Your own sign-in only reaches your own mailbox' {
         foreach ($rule in Invoke-GraphRead "users/$id/mailFolders/inbox/messageRules") {
@@ -260,8 +288,8 @@ function Get-TakeoverSign {
                 New-Finding 'MailForwarded' 'A rule sends their mail outside the company' "'$($rule.displayName)' sends to $($outside -join ', ')$off" `
                     'Ask them on the phone if they made it, not by email. Save a picture of it, then remove it'
             }
-            elseif ((Test-Has $rule.actions 'permanentDelete') -or (Test-Has $rule.actions 'delete') -or
-                ((Test-Has $rule.actions 'moveToFolder') -and (Test-Has $rule.actions 'markAsRead') -and $rule.actions.markAsRead)) {
+            elseif ((Test-On $rule.actions 'permanentDelete') -or (Test-On $rule.actions 'delete') -or
+                ((Test-Has $rule.actions 'moveToFolder') -and (Test-On $rule.actions 'markAsRead'))) {
                 New-Finding 'MailHidden' 'A rule deletes mail, or files it away as already read' "'$($rule.displayName)'$off" `
                     'Ask if they made it. Used to hide replies and security warnings'
             }
@@ -286,17 +314,23 @@ function Get-TakeoverSign {
 
     Read-Part 'the apps they allowed' 'Directory.Read.All' {
         foreach ($g in Invoke-GraphRead "users/$id/oauth2PermissionGrants") {
-            $risky = @("$($g.scope)".Trim() -split '\s+' | Where-Object { $_ -match '^(Mail\.(Read|ReadWrite|Send)|MailboxSettings\.ReadWrite|Files\.Read(Write)?\.All|Contacts\.Read(Write)?)(\.Shared)?$' })
+            $risky = @("$($g.scope)".Trim() -split '\s+' | Where-Object { $_ -match '^(Mail\.(Read|ReadBasic|ReadWrite|Send)|MailboxSettings\.ReadWrite|(IMAP|POP|EWS)\.AccessAsUser\.All|SMTP\.Send|Files\.Read(Write)?(\.All)?|Sites\.(Read|ReadWrite|Manage|FullControl)\.All|Contacts\.Read(Write)?)(\.Shared)?$' })
             if ($risky.Count) {
-                New-Finding 'AppHasAccess' 'They allowed an app to reach their mail, files or contacts' "app $($g.clientId) can use $($risky -join ', ')" `
+                # The name is a help, not proof: whoever made the app chose it.
+                $app = try { "'$((Invoke-GraphRead "servicePrincipals/$($g.clientId)`?`$select=displayName").displayName)' ($($g.clientId))" } catch { "$($g.clientId)" }
+                New-Finding 'AppHasAccess' 'They allowed an app to reach their mail, files or contacts' "app $app can use $($risky -join ', ')" `
                     'Look the app up in Entra. A new password does not stop it. Removing its permission does'
             }
         }
     }
 
     Read-Part 'the sign-in log' 'AuditLog.Read.All, and Entra ID P1' {
+        if ($start -lt $logBegins) {
+            New-Finding -Level 'NotChecked' -Code 'NotChecked' -What 'Microsoft keeps the sign-in log for 30 days, and you asked about longer' -Evidence "Since $($start.ToString('yyyy-MM-dd'))" `
+                -Next 'If the company sends its logs somewhere else, look there. Until then the time before is unknown, not clean'
+        }
         $from = $start.AddDays(-14).ToString('yyyy-MM-ddTHH:mm:ssZ')
-        $good = @(Invoke-GraphRead "auditLogs/signIns?`$filter=userId eq '$($account.id)' and createdDateTime ge $from&`$top=100" |
+        $good = @(Invoke-GraphRead "auditLogs/signIns?`$filter=userId eq '$($account.id)' and createdDateTime ge $from&`$top=1000" |
                 Where-Object { $_.status.errorCode -eq 0 -and (Test-Has $_ 'location') -and $_.location.countryOrRegion })
         $usual = @($good | Where-Object { ([datetime]$_.createdDateTime).ToUniversalTime() -lt $start } | ForEach-Object { $_.location.countryOrRegion } | Sort-Object -Unique)
         $recent = @($good | Where-Object { ([datetime]$_.createdDateTime).ToUniversalTime() -ge $start })
@@ -309,6 +343,8 @@ function Get-TakeoverSign {
         }
     }
 }
+
+function Test-On { param($Object, [string]$Name) (Test-Has $Object $Name) -and $Object.$Name -eq $true }
 
 function Get-Name { param($Method) foreach ($n in 'displayName', 'phoneNumber', 'emailAddress') { if (Test-Has $Method $n) { return $Method.$n } } }
 

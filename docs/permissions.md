@@ -5,10 +5,10 @@ All of them only read. They're the lowest Microsoft lists for reading someone el
 | Permission | Used for | Without it |
 | --- | --- | --- |
 | `User.Read.All` | The account and its licences | Nothing works |
-| `AuditLog.Read.All` | The sign-in log. Needs Entra ID P1 too | `NotChecked` for sign-ins |
+| `AuditLog.Read.All` | The sign-in log. Needs Entra ID P1 too, and a role such as Security Reader | `NotChecked` for sign-ins. With Reports Reader or Security Operator, no policy names |
 | `UserAuthenticationMethod.Read.All` | Second-step methods. You also need a role such as Authentication Administrator | `NotChecked` for methods |
 | `MailboxSettings.Read` | Inbox rules | `NotChecked` for rules |
-| `Directory.Read.All` | Apps the person allowed | `NotChecked` for apps |
+| `Directory.Read.All` | Apps the person allowed, and their names | `NotChecked` for apps |
 | `DeviceManagementManagedDevices.Read.All` | Their devices in Intune, and the rules each one fails. Needs an Intune licence too | `NotChecked` for devices |
 
 ## Signing in as yourself or as an app

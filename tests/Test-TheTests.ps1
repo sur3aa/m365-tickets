@@ -6,8 +6,8 @@ $breaks = @(
     @('An old mistake counts after they got in', 'if ($code -eq 0) { continue }', ''),
     @('"Stay signed in?" counts as a failure', '$script:NormalSteps = 50140, 50097', '$script:NormalSteps = @(1)'),
     @('Every policy is blamed, not only the one that blocked', "`$_ -and `$_.result -eq 'failure'", '$_'),
-    @('A refused log looks clean', "New-Finding -Level 'NotChecked' -Code 'NotChecked'", "`$null = New-Finding -Level 'NotChecked' -Code 'NotChecked'"),
-    @('Only the first page is read', "if (`$items.Count -lt `$Limit -and", 'if ($false -and'),
+    @('A refused log looks clean', "New-Finding -Level 'NotChecked' -Code 'NotChecked' -What `"Could", "`$null = New-Finding -Level 'NotChecked' -Code 'NotChecked' -What `"Could"),
+    @('Only the first page is read', "`$next = if (Test-Has `$answer '@odata.nextLink')", '$next = if ($false)'),
     @('It gives up when Microsoft is busy', '$try -ge 4', '$try -ge 1'),
     @('A device that went quiet is judged on old answers', 'if ($days -ge $ValidDays)', 'if ($false)'),
     @('Rules the device passes are reported too', "if (`$rule.state -notin 'nonCompliant', 'error', 'conflict') { continue }", ''),
@@ -20,6 +20,15 @@ $breaks = @(
     @('Forwarding inside the company raises an alarm', "-notin `$OurDomains", '-ne $null'),
     @('A rule that is switched off is not marked', "' (switched off now)'", "''"),
     @('Old second-step methods count as new', '.ToUniversalTime() -ge $start) {', '.Year -gt 1) {'),
+    @('It stops early and says nothing', 'if ($next -and $items.Count -ge $Limit) { throw', 'if ($next -and $items.Count -ge $Limit) { return $items; throw'),
+    @('Mail programs that use IMAP are not seen', '(IMAP|POP|EWS)', '(POP|EWS)'),
+    @('Access to only their own files is not seen', 'Files\.Read(Write)?(\.All)?', 'Files\.Read(Write)?\.All'),
+    @('An app without a readable name disappears', 'catch { "$($g.clientId)" }', 'catch { continue }'),
+    @('A time before the log began looks clean', 'if ($start -lt $logBegins)', 'if ($false)'),
+    @('delete = false counts as deleting', '-and $Object.$Name -eq $true', ''),
+    @('An account that is on again is called switched off', 'if ($code -eq 50057)', 'if ($false)'),
+    @('A policy nobody may see hides the whole reason', "if (Test-Has `$last 'appliedConditionalAccessPolicies')", 'if ($true)'),
+    @('A mistyped name is blamed on a permission', "-match '404|NotFound' }", "-match 'nothing' }"),
     @('A failed sign-in from abroad counts as a break-in', '$_.status.errorCode -eq 0 -and (Test-Has', '(Test-Has')
 )
 # PowerShell 7 does this one by itself, so only 5.1 can notice.
@@ -34,7 +43,8 @@ $good = [IO.File]::ReadAllText($file)
 
 function Get-Failed {
     $run = Invoke-Pester "$copy/tests/M365Tickets.Tests.ps1" -PassThru -Output None
-    if ($run.TotalCount -lt 1) { throw 'No tests ran, so this proves nothing' }
+    # Some must still pass: a module that can't be read proves nothing.
+    if ($run.PassedCount -lt 1) { throw 'No test passed, so this proves nothing' }
     $run.FailedCount + $run.FailedContainersCount
 }
 
