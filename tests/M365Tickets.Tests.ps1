@@ -232,3 +232,89 @@ Describe 'What someone left behind' {
         (Get-TakeoverSign huda@contoso.com -Since $Since).Level | Should -Be 'Note'
     }
 }
+
+# Each of these failed on v1.1.0. Most of them gave a clean or wrong answer without saying so.
+Describe 'Faults in v1.1.0' {
+    BeforeEach {
+        $script:World.Clear()
+        $script:World['users/huda%40contoso.com?'] = $Huda
+        foreach ($k in 'messageRules', 'authentication/methods', 'oauth2PermissionGrants', 'auditLogs/signIns') { $script:World[$k] = '[]' }
+        $script:Since = [datetime]::SpecifyKind('2027-01-08T00:00:00', 'Utc')
+    }
+
+    It 'sees an app that can read the mailbox with <Scope>' -TestCases @(
+        @{ Scope = 'IMAP.AccessAsUser.All' }, @{ Scope = 'EWS.AccessAsUser.All' }, @{ Scope = 'POP.AccessAsUser.All' }, @{ Scope = 'SMTP.Send' }
+        @{ Scope = 'Files.Read' }, @{ Scope = 'Files.ReadWrite' }, @{ Scope = 'Sites.Read.All' }, @{ Scope = 'Sites.FullControl.All' }
+    ) {
+        $script:World['oauth2PermissionGrants'] = "[{`"clientId`":`"c9`",`"scope`":`"openid $Scope`"}]"
+        $f = Get-TakeoverSign huda@contoso.com -Since $Since -Now $Now
+        Get-Codes $f | Should -Be 'AppHasAccess'
+        $f.Evidence | Should -BeLike "*$Scope*"
+    }
+
+    It 'names the app, and still reports it when the name cannot be read' {
+        $script:World['oauth2PermissionGrants'] = '[{"clientId":"c9","scope":"Mail.Read"},{"clientId":"c8","scope":"Mail.Read"}]'
+        $script:World['servicePrincipals/c9'] = '{"displayName":"Mail Helper"}'
+        $script:World['servicePrincipals/c8'] = 'deny'
+        $f = @(Get-TakeoverSign huda@contoso.com -Since $Since -Now $Now)
+        Get-Codes $f | Should -Be 'AppHasAccess,AppHasAccess'
+        $f[0].Evidence | Should -BeLike '*Mail Helper*c9*'
+        $f[1].Evidence | Should -BeLike '*c8*'
+    }
+
+    It 'finds a strange sign-in behind a thousand normal ones' {
+        $many = (1..1000 | ForEach-Object { New-SignIn '2027-01-09T10:00:00Z' 0 }) -join ','
+        $script:World['auditLogs/signIns'] = "{`"value`":[$many],`"@odata.nextLink`":`"https://graph.microsoft.com/v1.0/PAGE2`"}"
+        $script:World['PAGE2'] = "[$(New-SignIn '2027-01-08T03:00:00Z' 0 'Outlook' 'NL'),$(New-SignIn '2027-01-02T10:00:00Z' 0)]"
+        Get-Codes (Get-TakeoverSign huda@contoso.com -Since $Since -Now $Now) | Should -Be 'NewCountry'
+    }
+
+    It 'says so when there is more than it will read' {
+        $script:World['LONG'] = '{"value":[{"a":1},{"a":2}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/LONG"}'
+        InModuleScope M365Tickets { { Invoke-GraphRead 'LONG' -Limit 5 } | Should -Throw '*more than*' }
+    }
+
+    It 'says the log does not go back far enough' {
+        # Microsoft keeps it for 30 days. Before that, nothing is known.
+        $f = Get-TakeoverSign huda@contoso.com -Since $Now.AddDays(-45) -Now $Now
+        Get-Codes $f | Should -Be 'NotChecked'
+        $f.What | Should -BeLike '*30 days*'
+    }
+
+    It 'does not call a rule hidden when its delete is set to false' {
+        $script:World['messageRules'] = '[{"displayName":"Invoices","isEnabled":true,"actions":{"delete":false,"permanentDelete":false,"moveToFolder":"f1","markAsRead":false}}]'
+        Get-TakeoverSign huda@contoso.com -Since $Since -Now $Now | Should -BeNullOrEmpty
+    }
+
+    It 'still finds a rule that deletes with <Action>' -TestCases @(@{ Action = 'delete' }, @{ Action = 'permanentDelete' }) {
+        $script:World['messageRules'] = "[{`"displayName`":`".`",`"isEnabled`":true,`"actions`":{`"$Action`":true}}]"
+        Get-Codes (Get-TakeoverSign huda@contoso.com -Since $Since -Now $Now) | Should -Be 'MailHidden'
+    }
+
+    It 'does not say an account is switched off when it is on again' {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T11:00:00Z' 50057)]"
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'WasDisabled'
+        $f.Level | Should -Be 'Note'
+    }
+
+    It 'says once that an account is switched off, and not that they can sign in' {
+        $script:World['users/huda%40contoso.com?'] = $Huda -replace '"accountEnabled":true', '"accountEnabled":false' -replace '\[\{"skuId":"s1"\}\]', '[]'
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T11:00:00Z' 50057)]"
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'Disabled,NoLicence'
+        $f.What -join ' ' | Should -Not -BeLike '*can sign in*'
+    }
+
+    It 'still gives the reason when the policies are left out of the answer' {
+        $script:World['auditLogs/signIns'] = "[$(New-SignIn '2027-01-10T11:00:00Z' 53003)]" -replace ',"appliedConditionalAccessPolicies":\[\]'
+        $f = Get-SignInProblem huda@contoso.com -Now $Now
+        Get-Codes $f | Should -Be 'BlockedByPolicy'
+        $f.Evidence | Should -BeLike '*Policy.Read.ConditionalAccess*'
+    }
+
+    It '<Command> says a mistyped name does not exist, instead of blaming a permission' -TestCases @(@{ Command = 'Get-DeviceProblem' }, @{ Command = 'Get-TakeoverSign' }) {
+        $script:World.Clear()
+        Get-Codes (& $Command nobody@contoso.com) | Should -Be 'NotFound'
+    }
+}
